@@ -58,6 +58,14 @@ def evaluate_load(loadavg: dict, cpu_count: int, warn_factor: float = 2.0,
     return Finding("load", severity, f"1m load per CPU: {ratio:.2f}", detail)
 
 
+def _valid_id(info: object, attr: str) -> int | None:
+    value = getattr(info, attr, None)
+    # bool is an int subclass but never a valid uid/gid (#97, #101).
+    if not isinstance(value, int) or isinstance(value, bool):
+        return None
+    return value
+
+
 def check_world_writable(paths: Iterable[str | Path],
                          lstat: Callable[[str | Path], stat_result],
                          group_writable: bool = False) -> list[Finding]:
@@ -94,26 +102,26 @@ def check_world_writable(paths: Iterable[str | Path],
         if not stat.S_ISDIR(info.st_mode):  # non-directories are skipped
             continue
         sticky = bool(mode & stat.S_ISVTX)
-        needs_group_finding = group_writable and mode & stat.S_IWGRP and not sticky
-        group_id = None
-        missing_group_info = False
-        if needs_group_finding:
-            group_id = getattr(info, "st_gid", None)
-            # A reader without st_gid, or with a non-integer sentinel such as
-            # None, gives no usable gid (#92, #97). Keep evaluating permissions
-            # that are independently known (notably world-writable); only the
-            # group verdict is unknown. bool is an int subclass but not a gid.
-            if not isinstance(group_id, int) or isinstance(group_id, bool):
-                group_id = None
-                missing_group_info = True
         world_writable = bool(mode & stat.S_IWOTH and not sticky)
-        if world_writable:
+        needs_group_finding = bool(group_writable and mode & stat.S_IWGRP and not sticky)
+        owner_id = _valid_id(info, "st_uid") if (world_writable or needs_group_finding) else None
+        missing_owner_info = (world_writable or needs_group_finding) and owner_id is None
+        group_id = _valid_id(info, "st_gid") if needs_group_finding else None
+        missing_group_info = needs_group_finding and group_id is None
+
+        if world_writable and not missing_owner_info:
             findings.append(Finding(
                 "perms.world_writable", "warning",
                 f"{path}: world-writable directory without sticky bit",
-                {**detail, "owner": info.st_uid},
+                {**detail, "owner": owner_id},
             ))
-        if missing_group_info:
+        if missing_owner_info:
+            findings.append(Finding(
+                "perms", "unknown",
+                f"{path}: owner information is unavailable",
+                {**detail, "reason": "missing-owner-info"},
+            ))
+        elif missing_group_info:
             findings.append(Finding(
                 "perms", "unknown",
                 f"{path}: group ownership information is unavailable",
@@ -122,11 +130,11 @@ def check_world_writable(paths: Iterable[str | Path],
         elif not world_writable:
             findings.append(Finding("perms", "ok", f"{path}: directory mode {detail['mode']}",
                                     detail))
-        if needs_group_finding and not missing_group_info:
+        if needs_group_finding and not missing_group_info and not missing_owner_info:
             findings.append(Finding(
                 "perms.group_writable", "warning",
                 f"{path}: group-writable directory without sticky bit",
-                {**detail, "owner": info.st_uid, "group": group_id},
+                {**detail, "owner": owner_id, "group": group_id},
             ))
     return findings
 

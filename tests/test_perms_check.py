@@ -32,6 +32,96 @@ def test_world_writable_without_sticky_is_a_warning(tmp_path):
     assert finding.detail == {"path": str(tmp_path), "mode": "0777", "owner": 1234}
 
 
+def test_world_writable_without_st_uid_degrades_to_unknown(tmp_path):
+    reader = lambda path: SimpleNamespace(st_mode=stat.S_IFDIR | 0o0777, st_gid=1000)
+
+    (finding,) = check_world_writable([tmp_path], reader)
+
+    assert finding.check == "perms"
+    assert finding.severity == "unknown"
+    assert finding.detail == {
+        "path": str(tmp_path), "mode": "0777", "reason": "missing-owner-info"}
+    assert "owner" not in finding.detail
+
+
+@pytest.mark.parametrize("uid", [None, "1000", 1000.0, True], ids=repr)
+def test_world_writable_with_a_non_integer_st_uid_degrades_to_unknown(tmp_path, uid):
+    reader = lambda path: SimpleNamespace(
+        st_mode=stat.S_IFDIR | 0o0777, st_uid=uid, st_gid=1000)
+
+    (finding,) = check_world_writable([tmp_path], reader)
+
+    assert finding.check == "perms"
+    assert finding.severity == "unknown"
+    assert finding.detail == {
+        "path": str(tmp_path), "mode": "0777", "reason": "missing-owner-info"}
+    assert "owner" not in finding.detail
+
+
+def test_world_writable_with_uid_zero_is_still_a_warning(tmp_path):
+    (finding,) = check_world_writable(
+        [tmp_path], lambda path: fake_stat(stat.S_IFDIR | 0o0777, uid=0))
+
+    assert finding.check == "perms.world_writable"
+    assert finding.severity == "warning"
+    assert finding.detail == {"path": str(tmp_path), "mode": "0777", "owner": 0}
+
+
+def test_world_writable_without_st_uid_and_group_writable_enabled_degrades_to_unknown(tmp_path):
+    reader = lambda path: SimpleNamespace(st_mode=stat.S_IFDIR | 0o0777, st_gid=1000)
+
+    (finding,) = check_world_writable([tmp_path], reader, group_writable=True)
+
+    assert finding.check == "perms"
+    assert finding.severity == "unknown"
+    assert finding.detail == {
+        "path": str(tmp_path), "mode": "0777", "reason": "missing-owner-info"}
+    assert "owner" not in finding.detail
+
+
+def test_group_writable_without_st_uid_degrades_to_unknown(tmp_path):
+    reader = lambda path: SimpleNamespace(st_mode=stat.S_IFDIR | 0o2775, st_gid=99)
+
+    (finding,) = check_world_writable([tmp_path], reader, group_writable=True)
+
+    assert finding.check == "perms"
+    assert finding.severity == "unknown"
+    assert finding.detail == {
+        "path": str(tmp_path), "mode": "2775", "reason": "missing-owner-info"}
+    assert "owner" not in finding.detail
+
+
+class _UidTripwire:
+    """A reader result whose ``st_uid`` fails the test if anything reads it (#101)."""
+
+    def __init__(self, mode, gid=2000):
+        self.st_mode = mode
+        self.st_gid = gid
+
+    @property
+    def st_uid(self):
+        raise AssertionError("st_uid was read")
+
+
+@pytest.mark.parametrize("mode", [0o0755, 0o1777, 0o2775], ids=oct)
+def test_st_uid_is_not_read_for_non_world_writable_directories(tmp_path, mode):
+    (finding,) = check_world_writable(
+        [tmp_path], lambda path: _UidTripwire(stat.S_IFDIR | mode))
+
+    assert (finding.check, finding.severity) == ("perms", "ok")
+    assert finding.detail == {"path": str(tmp_path), "mode": format(mode, "04o")}
+
+
+@pytest.mark.parametrize("mode", [0o0755, 0o3775], ids=oct)
+def test_st_uid_is_not_read_without_write_risk_when_group_flag_is_on(tmp_path, mode):
+    (finding,) = check_world_writable(
+        [tmp_path], lambda path: _UidTripwire(stat.S_IFDIR | mode),
+        group_writable=True)
+
+    assert (finding.check, finding.severity) == ("perms", "ok")
+    assert finding.detail == {"path": str(tmp_path), "mode": format(mode, "04o")}
+
+
 def test_group_writable_without_sticky_is_a_warning_when_opted_in(tmp_path):
     findings = check_world_writable(
         [tmp_path], lambda path: fake_stat(stat.S_IFDIR | 0o2775, uid=1234, gid=99),
